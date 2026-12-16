@@ -1,4 +1,4 @@
-"""Session backend: sessions surviving server replacement (SES-001 through SES-020).
+"""Session backend: sessions surviving server replacement (SES-001 through SES-022).
 
 These run only against servers built with --enable-net=session. Clients
 connect over TCP to the reference edge in lib/session.py, which carries each
@@ -11,6 +11,7 @@ PANIC dump. Any other database, a checkpoint included, may disagree with the
 sessions about who is connected, so their clients are closed instead.
 """
 
+import hashlib
 import re
 import signal
 import socket
@@ -459,3 +460,49 @@ class TestResumedState:
 
         assert wait_for_eof(client, timeout=15.0)
         assert session.closed_by_server
+
+    def test_ses_021_partial_character_survives_graceful_restart(self, world, requires_unicode):
+        """SES-021: a multibyte character split across a graceful restart, its
+        first bytes read by the old server and the rest by the new one, arrives
+        as one character."""
+        client = world.connect()
+        player = client.eval_expect_success('player')
+        client.eval_expect_success('add_property(#0, "ses_021", 0, {player, "rw"})')
+        client._socket.sendall(';#0.ses_021 = "caf\xc3'.encode('latin-1'))
+        time.sleep(0.5)
+
+        new = world.graceful_restart()
+        world.wait_for_log(f"SESSION REATTACHED: {player}", instance=new)
+        client._socket.sendall(b'\xa9"\r\n')
+        time.sleep(0.5)
+        assert client.eval_expect_success('#0.ses_021') == '"caf\u00e9"'
+
+    def test_ses_022_saved_bytes_that_start_no_character_are_dropped(self, world,
+                                                                     requires_unicode):
+        """SES-022: a dump whose saved partial character can't be the start of
+        one (here two continuation bytes, as a build that reads characters
+        differently might leave) resumes with those bytes dropped, and the
+        input after them reads as usual."""
+        client = world.connect()
+        player = client.eval_expect_success('player')
+        client.eval_expect_success('add_property(#0, "ses_022", 0, {player, "rw"})')
+        client._socket.sendall(b';#0.ses_022 = "begun \xe2\x82')
+        time.sleep(0.5)
+
+        session = world.session_for(client)
+        dump = world.manager.stop(world.instance)
+        data = dump.read_bytes()
+        at = data.index(b'partial-input')
+        saved = b'0\n226\n0\n130\n'
+        assert data.index(saved, at) < at + 200, "the dump doesn't record the bytes"
+        data = data[:at] + data[at:].replace(saved, b'0\n128\n0\n128\n', 1)
+        dump.write_bytes(data)
+        # The edge resumes only from the dump the server named; this is that
+        # dump, changed.
+        session.database = hashlib.md5(data).digest()
+
+        new = world.restart_from(dump)
+        world.wait_for_log(f"SESSION REATTACHED: {player}", instance=new)
+        client.send('and finished"')
+        time.sleep(0.5)
+        assert client.eval_expect_success('#0.ses_022') == '"begun and finished"'
