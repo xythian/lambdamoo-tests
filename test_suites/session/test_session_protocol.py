@@ -1,12 +1,16 @@
-"""Session backend: the wire protocol as the server implements it (SPR-001 through SPR-022).
+"""Session backend: the wire protocol as the server implements it (SPR-001 through SPR-025).
 
 These speak protocol 1.0 to the server directly, as an edge would, to check
 the handshake, positions, acknowledgements and the server's refusal of frames
 and attachments the specification does not allow.
 """
 
+import grp
+import os
+import pwd
 import secrets
 import socket
+import stat
 import time
 
 import pytest
@@ -364,3 +368,41 @@ class TestControl:
         third, ports = self.next_listeners(control)
         assert third > second and ports == []
         assert f', {port}, '.encode() not in wizard.eval('listeners()')
+
+
+class TestSocketAccess:
+    """Who may open the server's socket."""
+
+    def test_spr_023_socket_is_the_servers_users_alone(self, session_server):
+        """SPR-023: without -u the socket's mode is 0600."""
+        mode = os.stat(session_server.socket_path).st_mode
+        assert stat.S_IMODE(mode) == 0o600
+
+    def test_spr_024_edge_user_gets_the_socket_group(self, requires_session, candidate_server,
+                                                      minimal_db, tmp_path):
+        """SPR-024: -u names an edge user: the socket goes to that user's
+        primary group with mode 0660, and the server's own user still
+        attaches. (Here the edge user is the server's own, the one user a test
+        can be sure of.)"""
+        user = pwd.getpwuid(os.geteuid())
+        socket_path = tmp_path / "moo.sock"
+        instance = candidate_server.start(database=minimal_db, session_socket=socket_path,
+                                          extra_args=['-u', user.pw_name])
+        try:
+            info = os.stat(socket_path)
+            assert stat.S_IMODE(info.st_mode) == 0o660
+            assert info.st_gid == user.pw_gid, grp.getgrgid(info.st_gid).gr_name
+            attached = Attached(socket_path)
+            assert attached.welcome.mode == MODE_INITIAL
+            assert f"Edge user = {user.pw_name}" in instance.get_log_contents()
+        finally:
+            candidate_server.stop(instance)
+
+    def test_spr_025_unknown_edge_user_stops_the_server(self, requires_session, candidate_server,
+                                                        minimal_db, tmp_path):
+        """SPR-025: a server told to trust an edge user that doesn't exist
+        doesn't start."""
+        with pytest.raises(RuntimeError) as failure:
+            candidate_server.start(database=minimal_db, session_socket=tmp_path / "moo.sock",
+                                   extra_args=['-u', 'no-such-edge-user-' + secrets.token_hex(4)])
+        assert "No user no-such-edge-user-" in str(failure.value)
