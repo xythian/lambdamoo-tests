@@ -47,6 +47,39 @@ def listen_on_free_port(client, obj, *args):
     return int(assert_moo_success(client.eval(f"listen({obj}, {free_port()}{extra})")))
 
 
+def connect_to_listener(port, timeout=3.0):
+    """Connect to a port listen() opened, waiting for it to accept.
+
+    On a session build listen() returns once the server has the listener;
+    the edge opens the port when the LISTENERS frame reaches it, a moment
+    later.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        except ConnectionRefusedError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
+def refuses_connections(port, timeout=3.0):
+    """Report whether the port refuses connections within the timeout.
+
+    On a session build the edge closes a port unlisten() dropped when the
+    next LISTENERS frame reaches it.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        except OSError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def read_until(sock, text, timeout=3.0):
     """Read from a socket until text is seen or the timeout passes; return what was read."""
     sock.settimeout(0.1)
@@ -80,7 +113,7 @@ class TestListeners:
         obj = assert_moo_success(client.eval("create(#1)"))
         define_verb(client, obj, "do_login_command", ['notify(player, "via listener: " + argstr);'])
         port = listen_on_free_port(client, obj)
-        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+        with connect_to_listener(port) as sock:
             sock.sendall(b"hello there\r\n")
             assert "via listener: hello there" in read_until(sock, "hello there")
 
@@ -93,11 +126,11 @@ class TestListeners:
         quiet = listen_on_free_port(client, obj)
         loud = listen_on_free_port(client, obj, 1)
         assert_moo_int(client.eval(f"{{{obj}, {loud}, 1}} in listeners() > 0"), 1)
-        with socket.create_connection(("127.0.0.1", loud), timeout=3) as sock:
+        with connect_to_listener(loud) as sock:
             sock.sendall(b"connect\r\n")
             assert "*** Connected ***" in read_until(sock, "***")
             assert_moo_int(client.eval(f"{guest} in connected_players() > 0"), 1)
-        with socket.create_connection(("127.0.0.1", quiet), timeout=3) as sock:
+        with connect_to_listener(quiet) as sock:
             sock.sendall(b"connect\r\n")
             assert "***" not in read_until(sock, "***", timeout=0.5)
             assert_moo_int(client.eval(f"{guest} in connected_players() > 0"), 1)
@@ -107,8 +140,7 @@ class TestListeners:
         obj = assert_moo_success(client.eval("create(#1)"))
         port = listen_on_free_port(client, obj)
         assert_moo_success(client.eval(f"unlisten({port})"))
-        with pytest.raises(OSError):
-            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        assert refuses_connections(port)
 
     def test_admin_005_listen_errors(self, client):
         """ADMIN-005: An invalid object or a port already listened on is E_INVARG; unlisten of an unknown port too."""
